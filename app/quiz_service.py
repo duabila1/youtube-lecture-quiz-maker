@@ -736,9 +736,22 @@ async def generate_quiz(
     effective_key = (gemini_api_key or os.getenv("GEMINI_API_KEY") or "").strip()
 
     if req.sourceType == "youtube":
-        if not req.lectureId:
+        if not req.lectureId and not req.segments:
             raise QuizGenerationError(400, "Missing lectureId for YouTube quiz generation.")
-        stored = lecture_store.get(req.lectureId)
+        stored = lecture_store.get(req.lectureId) if req.lectureId else None
+        if stored is None and req.segments:
+            stored = StoredLecture(
+                lecture_id=req.lectureId or f"lec_{uuid.uuid4().hex[:10]}",
+                video_id="",
+                youtube_url=req.youtubeUrl or "",
+                title=title or "YouTube Lecture",
+                channel=None,
+                duration_seconds=0,
+                chapters=[],
+                segments=list(req.segments),
+                transcription_source="captions",
+                detected_language=req.sourceLanguage,
+            )
         if stored is None:
             raise QuizGenerationError(
                 404,

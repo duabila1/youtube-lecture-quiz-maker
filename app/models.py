@@ -44,6 +44,7 @@ class LectureFetchResponse(BaseModel):
     transcriptReady: bool = True
     transcriptPreview: str = ""
     wordCount: int = 0
+    segments: List[TranscriptSegment] = Field(default_factory=list)
 
 
 class LowSpeechError(BaseModel):
@@ -79,6 +80,9 @@ class QuizGenerateRequest(BaseModel):
     lectureId: Optional[str] = None
     pastedText: Optional[str] = Field(default=None, max_length=250000)
     title: Optional[str] = Field(default=None, max_length=200)
+    youtubeUrl: Optional[str] = Field(default=None, max_length=500)
+    sourceLanguage: Optional[str] = Field(default=None, max_length=32)
+    segments: Optional[List[TranscriptSegment]] = None
     sections: List[SectionInput] = Field(default_factory=list)
     questionCount: int = Field(default=10, ge=1, le=30)
     difficulty: Literal["balanced", "easy", "medium", "hard"] = "balanced"

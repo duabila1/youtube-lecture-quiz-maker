@@ -802,6 +802,15 @@ By contrast, linear scan requires O(n) time in the worst case when the target el
       const payload = {
         sourceType: state.sourceType,
         lectureId: state.sourceType === "youtube" && state.lecture ? state.lecture.lectureId : null,
+        youtubeUrl: state.sourceType === "youtube" && state.lecture ? state.lecture.youtubeUrl || null : null,
+        sourceLanguage:
+          state.sourceType === "youtube" && state.lecture
+            ? state.lecture.detectedLanguage || null
+            : null,
+        segments:
+          state.sourceType === "youtube" && state.lecture && Array.isArray(state.lecture.segments)
+            ? state.lecture.segments
+            : null,
         pastedText: state.sourceType === "text" ? state.pastedText : null,
         title:
           state.sourceType === "text"

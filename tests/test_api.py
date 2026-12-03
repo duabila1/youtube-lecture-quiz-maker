@@ -538,4 +538,112 @@ def test_ytdlp_json3_fallback_when_transcript_api_blocked():
     assert body["transcriptionSource"] == "captions"
     assert body["wordCount"] >= 15
     assert "Neural networks" in body["transcriptPreview"]
+    assert len(body["segments"]) == 2
+
+
+def test_direct_gemini_youtube_url_fallback_on_cloud_block(monkeypatch):
+    from youtube_transcript_api._errors import RequestBlocked
+
+    monkeypatch.setenv("VERCEL", "1")
+    captured_payloads = []
+
+    class FakeGeminiResp:
+        status_code = 200
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "text": (
+                                        '{"speechDetected": true, "detectedLanguage": "hi", "segments": ['
+                                        '{"startSec": 0, "text": "Algebraic identities express equations that hold true for all values of the variables."},'
+                                        '{"startSec": 20, "text": "For example the square of a plus b equals a squared plus two a b plus b squared."}'
+                                        "]}"
+                                    )
+                                }
+                            ]
+                        }
+                    }
+                ]
+            }
+
+    class FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, url, json=None):
+            captured_payloads.append(json)
+            return FakeGeminiResp()
+
+    mock_meta = {
+        "title": "Algebraic Identities",
+        "channel": "NCERT Math",
+        "durationSeconds": 600,
+        "rawChapters": [],
+        "description": "",
+    }
+
+    with (
+        patch("app.lecture_service._fetch_metadata_sync", return_value=mock_meta),
+        patch("app.lecture_service.YouTubeTranscriptApi.list", side_effect=RequestBlocked("cloudblk123")),
+        patch("app.lecture_service._ytdlp_extract_info_sync", side_effect=RuntimeError("cloud blocked")),
+        patch("app.lecture_service.httpx.AsyncClient", FakeAsyncClient),
+    ):
+        resp = client.post(
+            "/api/lecture/fetch",
+            headers={"X-Gemini-Api-Key": "fake-key"},
+            json={"youtubeUrl": "https://www.youtube.com/watch?v=cloudblk123"},
+        )
+
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["transcriptionSource"] == "audio_fallback"
+    assert body["detectedLanguage"] == "hi"
+    assert len(body["segments"]) == 2
+    parts = captured_payloads[0]["contents"][0]["parts"]
+    assert parts[1]["file_data"]["file_uri"] == "https://www.youtube.com/watch?v=cloudblk123"
+
+
+def test_stateless_youtube_quiz_generation_without_lecture_store():
+    resp = client.post(
+        "/api/quiz/generate",
+        json={
+            "sourceType": "youtube",
+            "lectureId": "lec_missing_serverless_instance",
+            "youtubeUrl": "https://www.youtube.com/watch?v=stateless12",
+            "title": "Stateless Serverless Lecture",
+            "sourceLanguage": "en",
+            "segments": [
+                {
+                    "startSec": 10,
+                    "durationSec": 15,
+                    "text": "Impulse is defined as the product of net force and the time interval during collision.",
+                },
+                {
+                    "startSec": 35,
+                    "durationSec": 15,
+                    "text": "When a net force of 12 N acts for 0.5 s, the resulting impulse is 6.0 N·s.",
+                },
+            ],
+            "questionCount": 5,
+            "difficulty": "balanced",
+        },
+    )
+    assert resp.status_code == 200
+    quiz = resp.json()
+    assert quiz["youtubeUrl"] == "https://www.youtube.com/watch?v=stateless12"
+    assert len(quiz["questions"]) == 5
+
 

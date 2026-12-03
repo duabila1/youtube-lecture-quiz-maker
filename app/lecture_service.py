@@ -25,6 +25,7 @@ from youtube_transcript_api._errors import (
     TranscriptsDisabled,
     VideoUnavailable,
 )
+from youtube_transcript_api.proxies import GenericProxyConfig
 
 from app.models import ChapterInfo, LectureFetchResponse, TranscriptSegment
 from app.translator import (
@@ -333,6 +334,12 @@ def _record_caption_error(video_id: str, reason: str) -> None:
         _caption_error_by_video.pop(next(iter(_caption_error_by_video)), None)
 
 
+def _get_yt_proxy_url() -> Optional[str]:
+    """Return optional residential proxy URL configured for cloud deployments."""
+    proxy = (os.getenv("YT_PROXY_URL") or os.getenv("YOUTUBE_PROXY_URL") or "").strip()
+    return proxy or None
+
+
 def _ytdlp_extract_info_sync(
     video_id: str,
     download: bool = False,
@@ -342,6 +349,7 @@ def _ytdlp_extract_info_sync(
     """Run yt-dlp across resilient YouTube player client profiles."""
     last_exc: Optional[Exception] = None
     url = f"https://www.youtube.com/watch?v={video_id}"
+    proxy_url = _get_yt_proxy_url()
     for clients in profiles:
         opts: dict = {
             "quiet": True,
@@ -351,6 +359,8 @@ def _ytdlp_extract_info_sync(
             "socket_timeout": 15,
             "extractor_args": {"youtube": {"player_client": clients}},
         }
+        if proxy_url:
+            opts["proxy"] = proxy_url
         if not download:
             opts["ignore_no_formats_error"] = True
         if extra_opts:
@@ -530,12 +540,16 @@ def _fetch_captions_from_ytdlp_tracks(
         return None
 
     by_ext = {str(f.get("ext", "")).lower(): f for f in formats if f.get("url")}
+    proxy_url = _get_yt_proxy_url()
     for ext in ("json3", "srv1", "vtt"):
         fmt = by_ext.get(ext)
         if not fmt:
             continue
         try:
-            resp = httpx.get(fmt["url"], timeout=15.0, follow_redirects=True)
+            get_kwargs: dict = {"timeout": 15.0, "follow_redirects": True}
+            if proxy_url:
+                get_kwargs["proxy"] = proxy_url
+            resp = httpx.get(fmt["url"], **get_kwargs)
             resp.raise_for_status()
             if ext == "json3":
                 segments = _parse_json3_captions(resp.text)
@@ -566,7 +580,14 @@ def _fetch_captions_via_ytdlp_sync(video_id: str) -> Optional[List[TranscriptSeg
 
 def _fetch_captions_sync(video_id: str) -> Optional[List[TranscriptSegment]]:
     """Fetch YouTube captions via youtube-transcript-api, with yt-dlp caption fallback."""
-    api = YouTubeTranscriptApi()
+    proxy_url = _get_yt_proxy_url()
+    api = (
+        YouTubeTranscriptApi(
+            proxy_config=GenericProxyConfig(http_url=proxy_url, https_url=proxy_url)
+        )
+        if proxy_url
+        else YouTubeTranscriptApi()
+    )
     try:
         transcript_list = api.list(video_id)
     except VideoUnavailable as exc:
@@ -681,44 +702,24 @@ def _download_audio_sync(video_id: str, temp_dir: str) -> Tuple[Path, str]:
     return filename, mime_map.get(ext, "audio/mp4")
 
 
-async def _transcribe_audio_with_gemini(
-    audio_path: Path, mime_type: str, gemini_api_key: str
-) -> Tuple[bool, List[TranscriptSegment], Optional[str]]:
-    """Transcribe downloaded lecture audio via Gemini multimodal API."""
-    audio_bytes = audio_path.read_bytes()
-    if len(audio_bytes) > 19 * 1024 * 1024:
-        # Respect inline payload ceiling cleanly
-        raise LectureFetchError(
-            422,
-            {
-                "reason": "audio_too_large",
-                "message": (
-                    "Captions are disabled and this video's audio exceeds the inline "
-                    "transcription limit. Try pasting the lecture transcript or notes instead."
-                ),
-            },
-        )
+_TRANSCRIBE_PROMPT = (
+    "You are transcribing an educational lecture video or audio track. "
+    "Detect whether there is substantial spoken lecture content (vs silence, pure music, or noise). "
+    "Identify the primary spoken ISO-639-1 language code (e.g. 'en', 'es', 'ur', 'hi', 'ar'). "
+    "Always output all segment text in clear English—if the speaker uses another language, translate their speech accurately into English. "
+    "Return strict JSON matching: "
+    '{"speechDetected": boolean, "detectedLanguage": string, "segments": [{"startSec": number, "text": string}]}. '
+    "Keep segments roughly 15-30 seconds each with accurate startSec timestamps. "
+    "If there is little or no spoken lecture, set speechDetected to false and segments to []."
+)
 
-    b64_audio = base64.b64encode(audio_bytes).decode("ascii")
-    prompt = (
-        "You are transcribing an educational lecture audio track. "
-        "Detect whether there is substantial spoken lecture content (vs silence, pure music, or noise). "
-        "Identify the primary spoken ISO-639-1 language code (e.g. 'en', 'es', 'ur', 'hi', 'ar'). "
-        "Always output all segment text in clear English—if the speaker uses another language, translate their speech accurately into English. "
-        "Return strict JSON matching: "
-        '{"speechDetected": boolean, "detectedLanguage": string, "segments": [{"startSec": number, "text": string}]}. '
-        "Keep segments roughly 15-30 seconds each with accurate startSec timestamps. "
-        "If there is little or no spoken lecture, set speechDetected to false and segments to []."
-    )
+
+async def _run_gemini_transcription(
+    media_part: dict, gemini_api_key: str
+) -> Tuple[bool, List[TranscriptSegment], Optional[str]]:
+    """Call Gemini multimodal API to transcribe lecture speech into English segments."""
     payload = {
-        "contents": [
-            {
-                "parts": [
-                    {"text": prompt},
-                    {"inline_data": {"mime_type": mime_type, "data": b64_audio}},
-                ]
-            }
-        ],
+        "contents": [{"parts": [{"text": _TRANSCRIBE_PROMPT}, media_part]}],
         "generationConfig": {
             "responseMimeType": "application/json",
             "temperature": 0.1,
@@ -758,6 +759,37 @@ async def _transcribe_audio_with_gemini(
         if str(seg.get("text", "")).strip()
     ]
     return speech_detected, segments, detected_lang
+
+
+async def _transcribe_youtube_url_with_gemini(
+    youtube_url: str, gemini_api_key: str
+) -> Tuple[bool, List[TranscriptSegment], Optional[str]]:
+    """Transcribe a public YouTube URL directly via Gemini without downloading audio locally."""
+    media_part = {"file_data": {"mime_type": "video/mp4", "file_uri": youtube_url}}
+    return await _run_gemini_transcription(media_part, gemini_api_key)
+
+
+async def _transcribe_audio_with_gemini(
+    audio_path: Path, mime_type: str, gemini_api_key: str
+) -> Tuple[bool, List[TranscriptSegment], Optional[str]]:
+    """Transcribe downloaded lecture audio via Gemini multimodal API."""
+    audio_bytes = audio_path.read_bytes()
+    if len(audio_bytes) > 19 * 1024 * 1024:
+        # Respect inline payload ceiling cleanly
+        raise LectureFetchError(
+            422,
+            {
+                "reason": "audio_too_large",
+                "message": (
+                    "Captions are disabled and this video's audio exceeds the inline "
+                    "transcription limit. Try pasting the lecture transcript or notes instead."
+                ),
+            },
+        )
+
+    b64_audio = base64.b64encode(audio_bytes).decode("ascii")
+    media_part = {"inline_data": {"mime_type": mime_type, "data": b64_audio}}
+    return await _run_gemini_transcription(media_part, gemini_api_key)
 
 
 async def _check_cancelled(
@@ -855,53 +887,86 @@ async def fetch_lecture(
                 },
             )
 
-        with tempfile.TemporaryDirectory(prefix="lec_audio_") as tmp_dir:
-            try:
-                audio_path, mime_type = await asyncio.to_thread(
-                    _download_audio_sync, video_id, tmp_dir
-                )
-            except Exception as exc:
-                raise LectureFetchError(
-                    422,
-                    {
-                        "speechDetected": False,
-                        "reason": "audio_fallback_failed",
-                        "message": (
-                            "Captions were unavailable and automatic audio download could not complete. "
-                            "Try pasting lecture notes or choosing another video."
-                        ),
-                    },
-                ) from exc
-
-            await _check_cancelled(cancel_check)
+        transcribe_result = None
+        prefer_direct_gemini = bool(os.getenv("VERCEL")) or (
+            _caption_error_by_video.get(video_id) == "youtube_blocked"
+        )
+        if prefer_direct_gemini:
             set_progress(
                 request_id,
                 "transcribing_audio",
-                "Transcribing lecture audio and checking speech clarity...",
+                "Transcribing YouTube lecture directly with Gemini...",
             )
-            transcribe_result = await _transcribe_audio_with_gemini(
-                audio_path, mime_type, effective_key
-            )
-            if len(transcribe_result) == 3:
-                speech_ok, audio_segments, audio_lang = transcribe_result
-            else:
-                speech_ok, audio_segments = transcribe_result
-                audio_lang = None
-            if not speech_ok or not audio_segments:
-                raise LectureFetchError(
-                    422,
-                    {
-                        "speechDetected": False,
-                        "reason": "low_or_no_speech",
-                        "message": (
-                            "Little or no spoken lecture was detected. "
-                            "Try pasting lecture notes or choosing another video."
-                        ),
-                    },
+            try:
+                transcribe_result = await _transcribe_youtube_url_with_gemini(
+                    canonical_url, effective_key
                 )
-            raw_segments = audio_segments
-            transcription_source = "audio_fallback"
-            detected_language = audio_lang or "en"
+            except Exception:
+                transcribe_result = None
+
+        if transcribe_result is None:
+            with tempfile.TemporaryDirectory(prefix="lec_audio_") as tmp_dir:
+                try:
+                    audio_path, mime_type = await asyncio.to_thread(
+                        _download_audio_sync, video_id, tmp_dir
+                    )
+                    await _check_cancelled(cancel_check)
+                    set_progress(
+                        request_id,
+                        "transcribing_audio",
+                        "Transcribing lecture audio and checking speech clarity...",
+                    )
+                    transcribe_result = await _transcribe_audio_with_gemini(
+                        audio_path, mime_type, effective_key
+                    )
+                except LectureFetchError:
+                    raise
+                except Exception as exc:
+                    if not prefer_direct_gemini:
+                        try:
+                            set_progress(
+                                request_id,
+                                "transcribing_audio",
+                                "Transcribing YouTube lecture directly with Gemini...",
+                            )
+                            transcribe_result = await _transcribe_youtube_url_with_gemini(
+                                canonical_url, effective_key
+                            )
+                        except Exception:
+                            transcribe_result = None
+                    if transcribe_result is None:
+                        raise LectureFetchError(
+                            422,
+                            {
+                                "speechDetected": False,
+                                "reason": "audio_fallback_failed",
+                                "message": (
+                                    "Captions were unavailable and automatic audio download could not complete. "
+                                    "Try pasting lecture notes or choosing another video."
+                                ),
+                            },
+                        ) from exc
+
+        if len(transcribe_result) == 3:
+            speech_ok, audio_segments, audio_lang = transcribe_result
+        else:
+            speech_ok, audio_segments = transcribe_result
+            audio_lang = None
+        if not speech_ok or not audio_segments:
+            raise LectureFetchError(
+                422,
+                {
+                    "speechDetected": False,
+                    "reason": "low_or_no_speech",
+                    "message": (
+                        "Little or no spoken lecture was detected. "
+                        "Try pasting lecture notes or choosing another video."
+                    ),
+                },
+            )
+        raw_segments = audio_segments
+        transcription_source = "audio_fallback"
+        detected_language = audio_lang or "en"
 
     await _check_cancelled(cancel_check)
     set_progress(request_id, "speech_check", "Verifying spoken lecture content...")
@@ -991,4 +1056,5 @@ async def fetch_lecture(
         transcriptReady=True,
         transcriptPreview=preview_text,
         wordCount=word_count,
+        segments=cleaned_segments,
     )
