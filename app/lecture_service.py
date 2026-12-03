@@ -10,6 +10,7 @@ import os
 import re
 import tempfile
 import uuid
+import xml.etree.ElementTree as ET
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -100,6 +101,9 @@ lecture_store = LectureStore()
 progress_store: Dict[str, Dict[str, str]] = {}
 _caption_lang_by_video: Dict[str, str] = {}
 _caption_yt_translated: Dict[str, bool] = {}
+_caption_error_by_video: Dict[str, str] = {}
+
+YTDLP_CLIENT_PROFILES: Tuple[List[str], ...] = (["android_vr"], ["default"])
 
 
 def set_progress(request_id: Optional[str], step: str, message: str) -> None:
@@ -114,7 +118,7 @@ def set_progress(request_id: Optional[str], step: str, message: str) -> None:
 
 def extract_video_id(url: str) -> str:
     """Validate a YouTube URL and return its 11-character video ID."""
-    raw = (url or "").strip()
+    raw = (url or "").strip().strip("<>").strip()
     if not raw:
         raise LectureFetchError(
             400,
@@ -151,12 +155,15 @@ def extract_video_id(url: str) -> str:
         if parts:
             video_id = parts[0]
     else:
-        if parsed.path == "/watch":
+        clean_path = parsed.path.rstrip("/")
+        if clean_path in {"/watch", ""}:
             video_id = parse_qs(parsed.query).get("v", [None])[0]
         else:
             parts = [p for p in parsed.path.split("/") if p]
             if len(parts) >= 2 and parts[0] in {"embed", "shorts", "live", "v"}:
                 video_id = parts[1]
+            elif "v" in parse_qs(parsed.query):
+                video_id = parse_qs(parsed.query).get("v", [None])[0]
 
     if not video_id or not YOUTUBE_ID_RE.match(video_id):
         raise LectureFetchError(
@@ -304,27 +311,75 @@ def evaluate_speech_presence(
     return True, spoken_words, cleaned_segments
 
 
+def _record_caption_state(
+    video_id: str, detected_lang: Optional[str], yt_translated: bool
+) -> None:
+    """Store bounded per-video caption language and translation metadata."""
+    _caption_yt_translated[video_id] = yt_translated
+    if len(_caption_yt_translated) > 200:
+        _caption_yt_translated.pop(next(iter(_caption_yt_translated)), None)
+
+    if detected_lang:
+        normalized = detected_lang.split("-")[0].lower()
+        _caption_lang_by_video[video_id] = normalized
+        if len(_caption_lang_by_video) > 200:
+            _caption_lang_by_video.pop(next(iter(_caption_lang_by_video)), None)
+
+
+def _record_caption_error(video_id: str, reason: str) -> None:
+    """Store bounded per-video caption failure classification."""
+    _caption_error_by_video[video_id] = reason
+    if len(_caption_error_by_video) > 200:
+        _caption_error_by_video.pop(next(iter(_caption_error_by_video)), None)
+
+
+def _ytdlp_extract_info_sync(
+    video_id: str,
+    download: bool = False,
+    extra_opts: Optional[dict] = None,
+    profiles: Tuple[List[str], ...] = YTDLP_CLIENT_PROFILES,
+) -> Tuple[dict, Optional[Path]]:
+    """Run yt-dlp across resilient YouTube player client profiles."""
+    last_exc: Optional[Exception] = None
+    url = f"https://www.youtube.com/watch?v={video_id}"
+    for clients in profiles:
+        opts: dict = {
+            "quiet": True,
+            "no_warnings": True,
+            "skip_download": not download,
+            "noplaylist": True,
+            "socket_timeout": 15,
+            "extractor_args": {"youtube": {"player_client": clients}},
+        }
+        if not download:
+            opts["ignore_no_formats_error"] = True
+        if extra_opts:
+            opts.update(extra_opts)
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=download)
+                prepared = Path(ydl.prepare_filename(info)) if download else None
+                return info, prepared
+        except Exception as exc:
+            last_exc = exc
+            continue
+    if last_exc is not None:
+        raise last_exc
+    raise RuntimeError("yt-dlp failed without an error.")
+
+
 def _fetch_metadata_sync(video_id: str, youtube_url: str) -> dict:
-    """Extract video title, channel, duration, and chapters using yt-dlp."""
-    ydl_opts = {
-        "quiet": True,
-        "no_warnings": True,
-        "skip_download": True,
-        "extract_flat": False,
-        "noplaylist": True,
-        "socket_timeout": 15,
-    }
+    """Extract video title, channel, duration, chapters, and caption tracks using yt-dlp."""
     try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(
-                f"https://www.youtube.com/watch?v={video_id}", download=False
-            )
+        info, _ = _ytdlp_extract_info_sync(video_id, download=False)
         return {
             "title": info.get("title") or f"YouTube Lecture ({video_id})",
             "channel": info.get("uploader") or info.get("channel"),
             "durationSeconds": int(info.get("duration") or 0),
             "rawChapters": info.get("chapters") or [],
             "description": info.get("description") or "",
+            "subtitles": info.get("subtitles") or {},
+            "automaticCaptions": info.get("automatic_captions") or {},
         }
     except Exception:
         # Lightweight oEmbed fallback if yt-dlp metadata extraction hits a temporary block
@@ -354,13 +409,166 @@ def _fetch_metadata_sync(video_id: str, youtube_url: str) -> dict:
         }
 
 
+def _select_ytdlp_caption_track(
+    subtitles: dict, automatic_captions: dict
+) -> Tuple[Optional[list], Optional[str], bool]:
+    """Select best caption format list, detected language, and yt_translated flag."""
+    en_codes = ["en", "en-US", "en-GB", "en-CA", "en-AU"]
+    for code in en_codes:
+        if subtitles.get(code):
+            return subtitles[code], "en", False
+
+    if automatic_captions.get("en-orig"):
+        return automatic_captions["en-orig"], "en", False
+
+    other_orig = [
+        k[:-5]
+        for k in automatic_captions
+        if k.endswith("-orig") and not k.startswith("en")
+    ]
+    for code in en_codes:
+        if automatic_captions.get(code):
+            if other_orig:
+                return automatic_captions[code], other_orig[0], True
+            return automatic_captions[code], "en", False
+
+    if subtitles:
+        first_lang = next(iter(subtitles))
+        return subtitles[first_lang], first_lang, False
+
+    if automatic_captions:
+        orig_keys = [k for k in automatic_captions if k.endswith("-orig")]
+        first_lang = orig_keys[0] if orig_keys else next(iter(automatic_captions))
+        base_lang = first_lang[:-5] if first_lang.endswith("-orig") else first_lang
+        return automatic_captions[first_lang], base_lang, False
+
+    return None, None, False
+
+
+def _parse_json3_captions(raw_json: str) -> List[TranscriptSegment]:
+    """Parse YouTube json3 caption payload into TranscriptSegment entries."""
+    payload = json.loads(raw_json)
+    segments: List[TranscriptSegment] = []
+    for ev in payload.get("events") or []:
+        segs = ev.get("segs")
+        if not segs:
+            continue
+        text = "".join(str(s.get("utf8", "")) for s in segs)
+        cleaned = re.sub(r"\s+", " ", text).strip()
+        if not cleaned:
+            continue
+        start_sec = max(0.0, float(ev.get("tStartMs", 0)) / 1000.0)
+        dur_sec = max(0.0, float(ev.get("dDurationMs", 0)) / 1000.0)
+        segments.append(
+            TranscriptSegment(startSec=start_sec, durationSec=dur_sec, text=cleaned)
+        )
+    return segments
+
+
+def _parse_srv_xml_captions(raw_xml: str) -> List[TranscriptSegment]:
+    """Parse YouTube srv1 XML caption payload into TranscriptSegment entries."""
+    root = ET.fromstring(raw_xml)
+    segments: List[TranscriptSegment] = []
+    for elem in root.findall(".//text"):
+        text = "".join(elem.itertext())
+        cleaned = re.sub(r"\s+", " ", html.unescape(text)).strip()
+        if not cleaned:
+            continue
+        start_sec = max(0.0, float(elem.attrib.get("start", 0.0)))
+        dur_sec = max(0.0, float(elem.attrib.get("dur", 0.0)))
+        segments.append(
+            TranscriptSegment(startSec=start_sec, durationSec=dur_sec, text=cleaned)
+        )
+    return segments
+
+
+def _parse_vtt_time(ts: str) -> float:
+    parts = ts.strip().replace(",", ".").split(":")
+    if len(parts) == 3:
+        return int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2])
+    if len(parts) == 2:
+        return int(parts[0]) * 60 + float(parts[1])
+    return 0.0
+
+
+def _parse_vtt_captions(raw_vtt: str) -> List[TranscriptSegment]:
+    """Parse WebVTT caption text into TranscriptSegment entries, skipping duplicates."""
+    segments: List[TranscriptSegment] = []
+    blocks = re.split(r"\r?\n\r?\n", raw_vtt.strip())
+    last_text = ""
+    for block in blocks:
+        lines = [ln.strip() for ln in block.splitlines() if ln.strip()]
+        time_idx = next((i for i, ln in enumerate(lines) if "-->" in ln), -1)
+        if time_idx < 0:
+            continue
+        times = lines[time_idx].split("-->")
+        start_sec = _parse_vtt_time(times[0])
+        end_sec = _parse_vtt_time(times[1].split()[0]) if len(times) > 1 else start_sec
+        cue_lines = [re.sub(r"<[^>]+>", "", ln).strip() for ln in lines[time_idx + 1 :]]
+        text = re.sub(r"\s+", " ", " ".join(c for c in cue_lines if c)).strip()
+        if not text or text == last_text:
+            continue
+        last_text = text
+        segments.append(
+            TranscriptSegment(
+                startSec=max(0.0, start_sec),
+                durationSec=max(0.0, end_sec - start_sec),
+                text=text,
+            )
+        )
+    return segments
+
+
+def _fetch_captions_from_ytdlp_tracks(
+    video_id: str, subtitles: dict, automatic_captions: dict
+) -> Optional[List[TranscriptSegment]]:
+    """Download and parse captions from yt-dlp subtitle/automatic_captions dictionaries."""
+    formats, detected_lang, yt_translated = _select_ytdlp_caption_track(
+        subtitles or {}, automatic_captions or {}
+    )
+    if not formats:
+        return None
+
+    by_ext = {str(f.get("ext", "")).lower(): f for f in formats if f.get("url")}
+    for ext in ("json3", "srv1", "vtt"):
+        fmt = by_ext.get(ext)
+        if not fmt:
+            continue
+        try:
+            resp = httpx.get(fmt["url"], timeout=15.0, follow_redirects=True)
+            resp.raise_for_status()
+            if ext == "json3":
+                segments = _parse_json3_captions(resp.text)
+            elif ext == "srv1":
+                segments = _parse_srv_xml_captions(resp.text)
+            else:
+                segments = _parse_vtt_captions(resp.text)
+            if segments:
+                _record_caption_state(video_id, detected_lang, yt_translated)
+                return segments
+        except Exception:
+            continue
+    return None
+
+
+def _fetch_captions_via_ytdlp_sync(video_id: str) -> Optional[List[TranscriptSegment]]:
+    """Extract caption tracks via yt-dlp when youtube-transcript-api is blocked or fails."""
+    try:
+        info, _ = _ytdlp_extract_info_sync(video_id, download=False)
+    except Exception:
+        return None
+    return _fetch_captions_from_ytdlp_tracks(
+        video_id,
+        info.get("subtitles") or {},
+        info.get("automatic_captions") or {},
+    )
+
+
 def _fetch_captions_sync(video_id: str) -> Optional[List[TranscriptSegment]]:
-    """Fetch YouTube captions via youtube-transcript-api v1.2.5."""
+    """Fetch YouTube captions via youtube-transcript-api, with yt-dlp caption fallback."""
     api = YouTubeTranscriptApi()
     try:
         transcript_list = api.list(video_id)
-    except (TranscriptsDisabled, NoTranscriptFound):
-        return None
     except VideoUnavailable as exc:
         raise LectureFetchError(
             404,
@@ -369,8 +577,14 @@ def _fetch_captions_sync(video_id: str) -> Optional[List[TranscriptSegment]]:
                 "message": "This YouTube video is unavailable or private.",
             },
         ) from exc
-    except Exception:
+    except (TranscriptsDisabled, NoTranscriptFound):
+        _record_caption_error(video_id, "no_captions")
         return None
+    except Exception as exc:
+        err_name = type(exc).__name__
+        if "Blocked" in err_name or "TooManyRequests" in err_name or "429" in str(exc):
+            _record_caption_error(video_id, "youtube_blocked")
+        return _fetch_captions_via_ytdlp_sync(video_id)
 
     chosen = None
     detected_lang: Optional[str] = None
@@ -399,22 +613,17 @@ def _fetch_captions_sync(video_id: str) -> Optional[List[TranscriptSegment]]:
                         yt_translated = False
 
     if chosen is None:
-        return None
+        return _fetch_captions_via_ytdlp_sync(video_id)
 
-    _caption_yt_translated[video_id] = yt_translated
-    if len(_caption_yt_translated) > 200:
-        _caption_yt_translated.pop(next(iter(_caption_yt_translated)), None)
-
-    if detected_lang:
-        normalized = detected_lang.split("-")[0].lower()
-        _caption_lang_by_video[video_id] = normalized
-        if len(_caption_lang_by_video) > 200:
-            _caption_lang_by_video.pop(next(iter(_caption_lang_by_video)), None)
+    _record_caption_state(video_id, detected_lang, yt_translated)
 
     try:
         fetched = chosen.fetch()
-    except Exception:
-        return None
+    except Exception as exc:
+        err_name = type(exc).__name__
+        if "Blocked" in err_name or "TooManyRequests" in err_name or "429" in str(exc):
+            _record_caption_error(video_id, "youtube_blocked")
+        return _fetch_captions_via_ytdlp_sync(video_id)
 
     segments: List[TranscriptSegment] = []
     for item in fetched:
@@ -433,36 +642,36 @@ def _fetch_captions_sync(video_id: str) -> Optional[List[TranscriptSegment]]:
                     text=str(text),
                 )
             )
-    return segments if segments else None
+    if segments:
+        return segments
+    return _fetch_captions_via_ytdlp_sync(video_id)
 
 
 def _download_audio_sync(video_id: str, temp_dir: str) -> Tuple[Path, str]:
     """Download lightweight audio track via yt-dlp for fallback transcription."""
     out_template = str(Path(temp_dir) / f"{video_id}.%(ext)s")
-    ydl_opts = {
-        "format": "worstaudio[ext=m4a]/worstaudio/bestaudio",
+    extra_opts = {
+        "format": "worstaudio[ext=m4a]/worstaudio/bestaudio/worst[acodec!=none]/best[acodec!=none]",
         "outtmpl": out_template,
-        "quiet": True,
-        "no_warnings": True,
-        "noplaylist": True,
         "max_filesize": 24 * 1024 * 1024,
         "socket_timeout": 20,
     }
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(
-            f"https://www.youtube.com/watch?v={video_id}", download=True
-        )
-        filename = Path(ydl.prepare_filename(info))
-        if not filename.exists():
-            matches = list(Path(temp_dir).glob(f"{video_id}.*"))
-            if not matches:
-                raise RuntimeError("Audio download did not produce a file.")
-            filename = matches[0]
+    _, filename = _ytdlp_extract_info_sync(
+        video_id,
+        download=True,
+        extra_opts=extra_opts,
+        profiles=(["default"], ["android_vr"]),
+    )
+    if filename is None or not filename.exists():
+        matches = list(Path(temp_dir).glob(f"{video_id}.*"))
+        if not matches:
+            raise RuntimeError("Audio download did not produce a file.")
+        filename = matches[0]
 
     ext = filename.suffix.lower().lstrip(".")
     mime_map = {
         "m4a": "audio/mp4",
-        "mp4": "audio/mp4",
+        "mp4": "video/mp4",
         "webm": "audio/webm",
         "ogg": "audio/ogg",
         "opus": "audio/ogg",
@@ -580,7 +789,15 @@ async def fetch_lecture(
     set_progress(request_id, "captions", "Retrieving lecture captions...")
     _caption_lang_by_video.pop(video_id, None)
     _caption_yt_translated.pop(video_id, None)
+    _caption_error_by_video.pop(video_id, None)
     raw_segments = await asyncio.to_thread(_fetch_captions_sync, video_id)
+    if raw_segments is None and (meta.get("subtitles") or meta.get("automaticCaptions")):
+        raw_segments = await asyncio.to_thread(
+            _fetch_captions_from_ytdlp_tracks,
+            video_id,
+            meta.get("subtitles") or {},
+            meta.get("automaticCaptions") or {},
+        )
     transcription_source = "captions"
     detected_language: Optional[str] = _caption_lang_by_video.get(video_id, "en") if raw_segments else None
     yt_translated = _caption_yt_translated.get(video_id, False)
@@ -614,6 +831,18 @@ async def fetch_lecture(
             "Captions unavailable — running automatic audio transcription fallback...",
         )
         if not effective_key:
+            if _caption_error_by_video.get(video_id) == "youtube_blocked":
+                raise LectureFetchError(
+                    422,
+                    {
+                        "speechDetected": False,
+                        "reason": "youtube_rate_limited",
+                        "message": (
+                            "YouTube temporarily rate-limited caption requests from this network. "
+                            "Wait a moment and retry, add a Gemini API key in AI Settings, or paste your lecture notes instead."
+                        ),
+                    },
+                )
             raise LectureFetchError(
                 422,
                 {

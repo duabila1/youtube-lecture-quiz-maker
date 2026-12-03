@@ -29,6 +29,8 @@ def test_health_and_static_assets():
 
 def test_youtube_url_validation():
     assert extract_video_id("https://www.youtube.com/watch?v=dQw4w9WgXcQ") == "dQw4w9WgXcQ"
+    assert extract_video_id("https://www.youtube.com/watch/?v=dQw4w9WgXcQ") == "dQw4w9WgXcQ"
+    assert extract_video_id("https://www.youtube.com/?v=dQw4w9WgXcQ") == "dQw4w9WgXcQ"
     assert extract_video_id("https://youtu.be/dQw4w9WgXcQ?t=42") == "dQw4w9WgXcQ"
     assert extract_video_id("https://www.youtube.com/live/dQw4w9WgXcQ") == "dQw4w9WgXcQ"
 
@@ -490,3 +492,50 @@ def test_hindi_and_hinglish_transcripts_produce_english_only_quiz():
         assert not contains_non_english_script(q["explanation"])
         for opt_val in q["options"].values():
             assert not contains_non_english_script(opt_val)
+
+
+def test_ytdlp_json3_fallback_when_transcript_api_blocked():
+    from youtube_transcript_api._errors import RequestBlocked
+
+    json3_payload = (
+        '{"events": ['
+        '{"tStartMs": 1000, "dDurationMs": 4000, "segs": [{"utf8": "Neural networks "}, {"utf8": "learn hierarchical representations "}]},'
+        '{"tStartMs": 5000, "dDurationMs": 4000, "segs": [{"utf8": "of input data through gradient descent optimization across multiple hidden layers in deep learning."}]}'
+        "]}"
+    )
+
+    class FakeJson3Resp:
+        status_code = 200
+        text = json3_payload
+
+        def raise_for_status(self):
+            return None
+
+    mock_meta = {
+        "title": "Deep Learning Intro",
+        "channel": "3Blue1Brown",
+        "durationSeconds": 600,
+        "rawChapters": [],
+        "description": "",
+        "subtitles": {"en": [{"ext": "json3", "url": "https://example.com/subs.json3"}]},
+        "automaticCaptions": {},
+    }
+
+    with (
+        patch("app.lecture_service._fetch_metadata_sync", return_value=mock_meta),
+        patch("app.lecture_service.YouTubeTranscriptApi.list", side_effect=RequestBlocked("blocked1234")),
+        patch("app.lecture_service._ytdlp_extract_info_sync", side_effect=RuntimeError("skip extra extract")),
+        patch("app.lecture_service.httpx.get", return_value=FakeJson3Resp()),
+    ):
+        resp = client.post(
+            "/api/lecture/fetch",
+            json={"youtubeUrl": "https://www.youtube.com/watch?v=blocked1234"},
+        )
+
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["title"] == "Deep Learning Intro"
+    assert body["transcriptionSource"] == "captions"
+    assert body["wordCount"] >= 15
+    assert "Neural networks" in body["transcriptPreview"]
+
